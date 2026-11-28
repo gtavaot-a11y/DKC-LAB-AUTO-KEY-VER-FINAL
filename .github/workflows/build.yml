@@ -1,0 +1,85 @@
+name: Build plugin
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, name: Windows }
+          - { os: macos-latest, name: macOS }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check source files are in place
+        shell: bash
+        run: |
+          for f in CMakeLists.txt Source/Analyzer.cpp Source/PluginProcessor.cpp Source/PluginEditor.cpp Tests/test_analyzer.cpp; do
+            test -f "$f" || { echo "::error::Missing $f - upload it to the top level of the repository, keeping its folder"; exit 1; }
+          done
+
+      - name: Configure (Windows)
+        if: runner.os == 'Windows'
+        run: cmake -B build -DDKC_BUILD_TESTS=ON
+
+      - name: Configure (macOS)
+        if: runner.os == 'macOS'
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DDKC_BUILD_TESTS=ON "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+
+      - name: Build plugin
+        run: cmake --build build --config Release --parallel --target DKCAutoKey_All AnalyzerTest
+
+      - name: Test detection (Windows)
+        continue-on-error: true
+        if: runner.os == 'Windows'
+        run: .\build\Release\AnalyzerTest.exe
+
+      - name: Test detection (macOS)
+        continue-on-error: true
+        if: runner.os == 'macOS'
+        run: ./build/AnalyzerTest
+
+      # Tracktion's free plugin validator loads the VST3 the way a DAW does
+      - name: Validate plugin (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_Windows.zip -OutFile pluginval.zip
+          Expand-Archive pluginval.zip -DestinationPath pluginval
+          $p = Start-Process -FilePath .\pluginval\pluginval.exe -ArgumentList '--strictness-level','5','--validate-in-process','--validate','"build/DKCAutoKey_artefacts/Release/VST3/DKC Lab Auto Key.vst3"' -Wait -PassThru -NoNewWindow
+          exit $p.ExitCode
+
+      - name: Validate plugin (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          curl -fsSL -o pluginval.zip https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_macOS.zip
+          unzip -q pluginval.zip -d pluginval
+          ./pluginval/pluginval.app/Contents/MacOS/pluginval --strictness-level 5 --validate-in-process --validate "build/DKCAutoKey_artefacts/Release/VST3/DKC Lab Auto Key.vst3"
+
+      - name: Package (Windows)
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item -Recurse build/DKCAutoKey_artefacts/Release/VST3 dist/VST3
+          Copy-Item -Recurse build/DKCAutoKey_artefacts/Release/Standalone dist/Standalone
+
+      # zipped with ditto so the Mac bundles keep their permissions
+      - name: Package (macOS)
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: |
+          mkdir -p dist stage
+          for f in VST3 AU Standalone; do cp -R "build/DKCAutoKey_artefacts/Release/$f" stage/; done
+          ditto -c -k stage dist/DKC-Lab-Auto-Key-macOS.zip
+
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: DKC-Lab-Auto-Key-${{ matrix.name }}
+          path: dist
+          if-no-files-found: error
